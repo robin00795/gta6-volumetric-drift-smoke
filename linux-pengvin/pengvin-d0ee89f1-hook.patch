@@ -1,0 +1,231 @@
+diff --git a/crates/pengvin-gpu/src/d3d12x/list.rs b/crates/pengvin-gpu/src/d3d12x/list.rs
+index dfd1b35f..b3269ba8 100644
+--- a/crates/pengvin-gpu/src/d3d12x/list.rs
++++ b/crates/pengvin-gpu/src/d3d12x/list.rs
+@@ -2710,7 +2710,7 @@ impl CommandList {
+         // After predication closes: a false predicate must not skip the unpack's kernel (#573).
+         self.sync_packed4(&color_clears, unpack);
+         self.pass_begins(depth);
+-        if self.rtv_count == 6 && crate::vk::framegen::needs_inputs()
++        if self.rtv_count == 6 && (crate::vk::framegen::needs_inputs() || crate::external::has_pre_upscale_hooks())
+             && let Some(dsv) = depth
+             && let Some(z) = dsv.native
+             && let Some(motion) = self.rtvs[4].and_then(|m| m.native)
+diff --git a/crates/pengvin-gpu/src/external.rs b/crates/pengvin-gpu/src/external.rs
+index 4835bc47..a02fbf07 100644
+--- a/crates/pengvin-gpu/src/external.rs
++++ b/crates/pengvin-gpu/src/external.rs
+@@ -146,11 +146,17 @@ pub fn clear_pre_upscale_hooks() {
+     HAS_PRE_UPSCALE_HOOKS.store(false, Ordering::Release);
+ }
+ 
++pub(crate) fn has_pre_upscale_hooks() -> bool {
++    HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire)
++}
++
+ fn run_pre_upscale_hooks(args: &Upscale) -> bool {
+-    if !HAS_PRE_UPSCALE_HOOKS.load(Ordering::Acquire) {
++    if !has_pre_upscale_hooks() {
+         return false;
+     }
+     let Some(dev) = device() else { return false };
++    let view = camera::peek(args.depth.image, args.motion.image);
++    let (pose, vertical_scale, [depth_a, depth_b]) = view.unwrap_or_default();
+     let frame = PreUpscaleFrame {
+         size: size_of::<PreUpscaleFrame>() as u32,
+         device: dev.device,
+@@ -163,6 +169,22 @@ fn run_pre_upscale_hooks(args: &Upscale) -> bool {
+         depth_image: args.depth.image,
+         motion_image: args.motion.image,
+         output_image: args.output.image,
++        camera_valid: view.is_some().into(),
++        vertical_scale,
++        camera: pose,
++        depth_a,
++        depth_b,
++        color_format: match args.color.description[1] {
++            FFX_R16G16B16A16_FLOAT => VK_R16G16B16A16_SFLOAT,
++            FFX_R11G11B10_FLOAT => VK_B10G11R11_UFLOAT,
++            FFX_R9G9B9E5_SHAREDEXP => VK_E5B9G9R9_UFLOAT,
++            _ => 0,
++        } as u32,
++        depth_format: match args.depth.description[7] {
++            usage if usage & FFX_USAGE_STENCILTARGET != 0 => VK_D32_SFLOAT_S8_UINT,
++            usage if usage & FFX_USAGE_DEPTHTARGET != 0 => VK_D32_SFLOAT,
++            _ => VK_R32_SFLOAT,
++        } as u32,
+     };
+     let entries: Vec<_> = {
+         let hooks = PRE_UPSCALE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+diff --git a/crates/pengvin-gpu/src/external/camera.rs b/crates/pengvin-gpu/src/external/camera.rs
+index 16eb4c8b..64749441 100644
+--- a/crates/pengvin-gpu/src/external/camera.rs
++++ b/crates/pengvin-gpu/src/external/camera.rs
+@@ -12,6 +12,7 @@ struct View {
+     depth: [VkImage; 2],
+     motion: VkImage,
+     vertical_scale: f32,
++    depth_terms: [f32; 2],
+     jitter_ndc: [f32; 2],
+     pose: Pose,
+     look: Option<pengvin_win32::look::Origin>,
+@@ -60,7 +61,7 @@ impl Views {
+     }
+ }
+ 
+-fn read(table: u32) -> Option<(Pose, f32, [f32; 2])> {
++fn read(table: u32) -> Option<(Pose, f32, [f32; 2], [f32; 2])> {
+     const WORDS: usize = 52;
+     let (constants, bytes) = buffer(table, 9)?;
+     if bytes < WORDS as u64 * 4 {
+@@ -101,11 +102,13 @@ fn read(table: u32) -> Option<(Pose, f32, [f32; 2])> {
+         [position, up, right, back.map(|v| -v)],
+         data[21],
+         [-data[24], data[25]],
++        // Clip z = v z * [26] + [30], clip w = -v z.
++        [-data[26], data[30]],
+     ))
+ }
+ 
+ pub(crate) fn observe(table: u32, depth: [VkImage; 2], motion: VkImage) {
+-    let Some((pose, vertical_scale, jitter_ndc)) = read(table) else {
++    let Some((pose, vertical_scale, jitter_ndc, depth_terms)) = read(table) else {
+         return;
+     };
+     let view = View {
+@@ -113,6 +116,7 @@ pub(crate) fn observe(table: u32, depth: [VkImage; 2], motion: VkImage) {
+         depth,
+         motion,
+         vertical_scale,
++        depth_terms,
+         jitter_ndc,
+         pose,
+         look: pengvin_win32::look::origin(),
+@@ -120,6 +124,32 @@ pub(crate) fn observe(table: u32, depth: [VkImage; 2], motion: VkImage) {
+     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).see(view);
+ }
+ 
++/// What the title tells its upscaler about a frame, by which its camera is found.
++#[derive(Clone, Copy)]
++pub struct Upscaling {
++    pub render: [u32; 2],
++    pub jitter: [f32; 2],
++    pub fov: f32,
++}
++
++thread_local! {
++    static UPSCALING: std::cell::Cell<Option<Upscaling>> = const { std::cell::Cell::new(None) };
++}
++
++/// Called on the thread that is about to record the upscaling, for its pre-upscale hooks.
++pub fn announce(upscaling: Upscaling) {
++    UPSCALING.set(Some(upscaling));
++}
++
++/// The camera of the upscaling being recorded (pose, vertical scale, depth terms), left for `take`.
++pub(super) fn peek(depth: VkImage, motion: VkImage) -> Option<(Pose, f32, [f32; 2])> {
++    let Upscaling { render, jitter, fov } = UPSCALING.take()?;
++    let sequence = upscaler_dispatches();
++    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
++    let view = views.0.iter().find(|v| v.sequence + KEPT as u64 > sequence && v.is(depth, motion, render, jitter, fov))?;
++    Some((view.pose, view.vertical_scale, view.depth_terms))
++}
++
+ pub fn take(
+     depth: VkImage,
+     motion: VkImage,
+diff --git a/crates/pengvin-hle/src/modules/fidelityfx.rs b/crates/pengvin-hle/src/modules/fidelityfx.rs
+index 5cf4a20a..175bfe92 100644
+--- a/crates/pengvin-hle/src/modules/fidelityfx.rs
++++ b/crates/pengvin-hle/src/modules/fidelityfx.rs
+@@ -1126,6 +1126,11 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
+         fov: f(7),
+     };
+     let generation_reset = std::cell::Cell::new(reset || changed);
++    pengvin_gpu::external::camera::announce(pengvin_gpu::external::camera::Upscaling {
++        render: title.render_size,
++        jitter: title.jitter,
++        fov: f(7),
++    });
+     let done = pengvin_gpu::external::upscale(
+         title.list.cast_const(),
+         [r(0), r(1), r(2), r(6)],
+diff --git a/crates/pengvin-mod/include/pengvin_mod.h b/crates/pengvin-mod/include/pengvin_mod.h
+index 6e23c9f6..b3baa753 100644
+--- a/crates/pengvin-mod/include/pengvin_mod.h
++++ b/crates/pengvin-mod/include/pengvin_mod.h
+@@ -676,6 +676,14 @@ typedef struct pengvin_pre_upscale_frame {
+     uint64_t depth_image;
+     uint64_t motion_image;
+     uint64_t output_image;
++    /* The rest only when size covers it. The camera fields are this frame's own when camera_valid. */
++    uint32_t camera_valid;
++    float vertical_scale;  /* 1 / tan(vertical field of view / 2) */
++    float camera[4][3];    /* position, up, right, forward, in world space */
++    float depth_a;         /* depth = depth_a + depth_b / distance along forward */
++    float depth_b;
++    uint32_t color_format; /* VkFormat, 0 when unknown */
++    uint32_t depth_format;
+ } pengvin_pre_upscale_frame_t;
+ 
+ typedef void (*pengvin_pre_upscale_hook_fn)(
+@@ -1751,7 +1759,7 @@ PENGVIN_STATIC_ASSERT(sizeof(pengvin_overlay_t) == 208, "pengvin_overlay_t size
+ PENGVIN_STATIC_ASSERT(sizeof(pengvin_file_watcher_t) == 48, "pengvin_file_watcher_t size mismatch");
+ PENGVIN_STATIC_ASSERT(sizeof(pengvin_read_info_t) == 64, "pengvin_read_info_t size mismatch");
+ PENGVIN_STATIC_ASSERT(sizeof(pengvin_read_plan_t) == 24, "pengvin_read_plan_t size mismatch");
+-PENGVIN_STATIC_ASSERT(sizeof(pengvin_pre_upscale_frame_t) == 80, "pengvin_pre_upscale_frame_t size mismatch");
++PENGVIN_STATIC_ASSERT(sizeof(pengvin_pre_upscale_frame_t) == 152, "pengvin_pre_upscale_frame_t size mismatch");
+ PENGVIN_STATIC_ASSERT(sizeof(pengvin_actions_ext_api_t) == 32, "pengvin_actions_ext_api_t size mismatch");
+ PENGVIN_STATIC_ASSERT(sizeof(pengvin_memory_ext_api_t) == 56, "pengvin_memory_ext_api_t size mismatch");
+ PENGVIN_STATIC_ASSERT(sizeof(pengvin_external_overlay_frame_t) == 48, "pengvin_external_overlay_frame_t size mismatch");
+diff --git a/crates/pengvin-mod/src/events.rs b/crates/pengvin-mod/src/events.rs
+index 4e6cd268..e914408e 100644
+--- a/crates/pengvin-mod/src/events.rs
++++ b/crates/pengvin-mod/src/events.rs
+@@ -205,6 +205,18 @@ pub struct PreUpscaleFrame {
+     pub depth_image: u64,
+     pub motion_image: u64,
+     pub output_image: u64,
++    /// Set when the camera fields below are this frame's own; read them only when `size` covers them.
++    pub camera_valid: u32,
++    /// 1 / tan(vertical field of view / 2).
++    pub vertical_scale: f32,
++    /// Position, up, right and forward, in world space.
++    pub camera: [[f32; 3]; 4],
++    /// Depth is `depth_a + depth_b / distance`, along the camera's forward.
++    pub depth_a: f32,
++    pub depth_b: f32,
++    /// `VkFormat` of `color_image` and `depth_image`, 0 when unknown.
++    pub color_format: u32,
++    pub depth_format: u32,
+ }
+ 
+ /// Callback invoked right before the external upscaler pass on a recording command buffer.
+diff --git a/crates/pengvin-mod/src/lib.rs b/crates/pengvin-mod/src/lib.rs
+index 07bb7b65..48a657e1 100644
+--- a/crates/pengvin-mod/src/lib.rs
++++ b/crates/pengvin-mod/src/lib.rs
+@@ -1031,8 +1031,9 @@ mod tests {
+             destination_size: 32, destination: 40, name: 48, name_len: 56,
+         );
+         layout!(ReadPlan, pengvin_read_plan_t, 24, kind: 0, len: 8, cookie: 16);
+-        layout!(PreUpscaleFrame, pengvin_pre_upscale_frame_t, 80,
++        layout!(PreUpscaleFrame, pengvin_pre_upscale_frame_t, 152,
+             size: 0, device: 8, cmd: 32, color_image: 40, output_image: 72,
++            camera_valid: 80, vertical_scale: 84, camera: 88, depth_a: 136, color_format: 144, depth_format: 148,
+         );
+         layout!(layers::TextureLayer, pengvin_texture_layer_t, 40, boxes: 32);
+         layout!(TextureLayersApi, pengvin_texture_layers_api_t, 32);
+diff --git a/crates/pengvin-runtime/src/mods/compat.rs b/crates/pengvin-runtime/src/mods/compat.rs
+index b76411ed..f5f6226e 100644
+--- a/crates/pengvin-runtime/src/mods/compat.rs
++++ b/crates/pengvin-runtime/src/mods/compat.rs
+@@ -497,7 +497,7 @@ const _: () = {
+     assert!(offset_of!(V2Session, file_hooks) == 824);
+     assert!(size_of::<V2FileHooks>() == 24);
+     assert!(size_of::<V2Session>() == 848);
+-    assert!(size_of::<PreUpscaleFrame>() == 80);
++    assert!(size_of::<PreUpscaleFrame>() == 152);
+     // Legacy watchers are the 40-byte ABI v1 table; the host reads only what `size` covers.
+     assert!(offset_of!(FileWatcher, on_object) == FileWatcher::SIZE_V1 as usize);
+     assert!(size_of::<ReadInfo>() == 64);

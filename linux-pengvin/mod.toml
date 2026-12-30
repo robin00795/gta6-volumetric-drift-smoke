@@ -1,0 +1,6 @@
+name = "Volumetric Drift Smoke"
+version = "2.3.0"
+author = "robin00795"
+description = "Volumetric 3D tyre smoke for drifts and burnouts."
+library = "drift-smoke.so"
+enabled = false
